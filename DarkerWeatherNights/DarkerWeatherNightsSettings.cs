@@ -37,7 +37,7 @@ public sealed class DarkerWeatherNightsSettings
 
     private static void ValidateRange(double value, string name)
     {
-        if (value < 0d || value > 1d)
+        if (!double.IsFinite(value) || value < 0d || value > 1d)
         {
             throw new ValidationException($"{name} must be between 0 and 1 (inclusive).");
         }

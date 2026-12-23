@@ -9,7 +9,8 @@ Typically, “darker nights” mods uniformly reduce Image Space brightness, whi
 
 ## How it works
 
-It scales the RGB values in night subtrees of the WTHR (Weather) and VOLI (Volumetric Lighting) records, plus FNAM (Fog Distance), using configurable multipliers.
+Configurable multipliers scale the night-time RGB values and fog distances (FNAM) in WTHR (Weather) records.
+They also scale the RGB values in the VOLI (Volumetric Lighting) records referenced by the night slot of HNAM.
 
 - PNAM - Cloud Colors (night): darker overcast/cloud layers.
 - NAM0 - Weather Colors (night): sky upper/lower, horizon ring, ambient, sunlight (moonlight), fog near/far, effect lighting, sky statics, water brightness, moon glare.

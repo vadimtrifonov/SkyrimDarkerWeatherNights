@@ -14,7 +14,7 @@ internal sealed class WeatherProcessor
 {
     private readonly IPatcherState<ISkyrimMod, ISkyrimModGetter> _state;
     private readonly DarkerWeatherNightsSettings _settings;
-    private readonly HashSet<FormKey> _scaledVolumetricLights = new();
+    private readonly Dictionary<FormKey, FormKey> _nightVolumetricLights = new();
     private static readonly HashSet<ModKey> VanillaWeatherModKeys = new()
     {
         ModKey.FromNameAndExtension("Skyrim.esm"),
@@ -44,21 +44,16 @@ internal sealed class WeatherProcessor
             }
 
             Weather? patchWeather = null;
-            Weather EnsurePatchWeather()
-            {
-                patchWeather ??= _state.PatchMod.Weathers.GetOrAddAsOverride(weatherGetter);
-                return patchWeather;
-            }
+            Weather EnsurePatchWeather() => patchWeather ??= _state.PatchMod.Weathers.GetOrAddAsOverride(weatherGetter);
 
-            var beforeColors = _colorChanges;
             var weatherRecordChanged = false;
             weatherRecordChanged |= ScaleCloudLayers(weatherGetter, EnsurePatchWeather);
             weatherRecordChanged |= ScaleNam0WeatherColors(weatherGetter, EnsurePatchWeather);
             weatherRecordChanged |= ScaleDirectionalAmbientLighting(weatherGetter, EnsurePatchWeather);
             weatherRecordChanged |= ScaleFogDistances(weatherGetter, EnsurePatchWeather);
-            var volumetricChanged = ScaleVolumetricLighting(weatherGetter);
+            weatherRecordChanged |= ScaleVolumetricLighting(weatherGetter, EnsurePatchWeather);
 
-            if (weatherRecordChanged || volumetricChanged || beforeColors != _colorChanges)
+            if (weatherRecordChanged)
             {
                 _weatherChanges++;
             }
@@ -84,9 +79,20 @@ internal sealed class WeatherProcessor
             }
         }
 
-        if (_settings.WeatherInclusion == DarkerWeatherNightsSettings.WeatherInclusionMode.Vanilla)
+        if (_settings.WeatherInclusion == DarkerWeatherNightsSettings.WeatherInclusionMode.Vanilla &&
+            !VanillaWeatherModKeys.Contains(weather.FormKey.ModKey))
         {
-            return !VanillaWeatherModKeys.Contains(weather.FormKey.ModKey);
+            return true;
+        }
+
+        // Synthesis can substitute an older Mutagen version than the project specifies.
+        if (weather.FormVersion < 43 && weather.VolumetricLighting != null &&
+            typeof(Weather).Assembly.GetName().Version < new Version(0, 55, 0))
+        {
+            Console.WriteLine(
+                $"Darker Weather Nights: Warning: Skipping {editorId} ({weather.FormKey}, form version {weather.FormVersion}). " +
+                "Mutagen would discard its volumetric lighting links (HNAM). Use Mutagen 0.55.0 or newer in Synthesis.");
+            return true;
         }
 
         return false;
@@ -288,78 +294,76 @@ internal sealed class WeatherProcessor
         return changed;
     }
 
-    private bool ScaleVolumetricLighting(IWeatherGetter source)
+    private bool ScaleVolumetricLighting(IWeatherGetter source, Func<Weather> ensureDestination)
     {
         var nightLink = source.VolumetricLighting?.Night;
-        if (nightLink == null)
+        var multiplier = _settings.HNAM.VolumetricLightingNightMultiplier;
+        if (nightLink == null || multiplier == 1)
         {
             return false;
         }
 
-        if (_scaledVolumetricLights.Contains(nightLink.FormKey))
+        if (!_nightVolumetricLights.TryGetValue(nightLink.FormKey, out var nightKey))
         {
-            return false;
+            var baseline = nightLink.TryResolve(_state.LinkCache);
+            if (baseline == null ||
+                !TryGetVolumetricColorChannels(baseline, out var r, out var g, out var b) ||
+                IsAchromatic(r, g, b))
+            {
+                return false;
+            }
+
+            var scaledR = ScaleVolumetricChannel(r, multiplier);
+            var scaledG = ScaleVolumetricChannel(g, multiplier);
+            var scaledB = ScaleVolumetricChannel(b, multiplier);
+            if (scaledR == r && scaledG == g && scaledB == b)
+            {
+                return false;
+            }
+
+            // Source EditorIDs can be missing or repeated. Key persistent allocations by source FormKey.
+            nightKey = _state.PatchMod.GetNextFormKey($"DWN_Night_{baseline.FormKey}");
+            var night = _state.PatchMod.VolumetricLightings.DuplicateInAsNewRecord(baseline, nightKey);
+            night.EditorID = $"DWN_{baseline.EditorID ?? "VOLI"}_{nightKey.ID:X6}";
+            night.ColorR = scaledR;
+            night.ColorG = scaledG;
+            night.ColorB = scaledB;
+
+            _nightVolumetricLights.Add(nightLink.FormKey, nightKey);
+            _colorChanges++;
         }
 
-        var baseline = nightLink.TryResolve(_state.LinkCache);
-        if (baseline == null)
-        {
-            return false;
-        }
-
-        if (!TryGetVolumetricColorChannels(baseline, out var r, out var g, out var b))
-        {
-            return false;
-        }
-
-        if (IsAchromatic(r, g, b))
-        {
-            return false;
-        }
-
-        var scaledR = ScaleVolumetricChannel(r, _settings.HNAM.VolumetricLightingNightMultiplier);
-        var scaledG = ScaleVolumetricChannel(g, _settings.HNAM.VolumetricLightingNightMultiplier);
-        var scaledB = ScaleVolumetricChannel(b, _settings.HNAM.VolumetricLightingNightMultiplier);
-
-        if (AreVolumetricChannelsEqual(scaledR, r) &&
-            AreVolumetricChannelsEqual(scaledG, g) &&
-            AreVolumetricChannelsEqual(scaledB, b))
-        {
-            return false;
-        }
-
-        var overrideRecord = _state.PatchMod.VolumetricLightings.GetOrAddAsOverride(baseline);
-        overrideRecord.ColorR = scaledR;
-        overrideRecord.ColorG = scaledG;
-        overrideRecord.ColorB = scaledB;
-
-        _scaledVolumetricLights.Add(nightLink.FormKey);
-        _colorChanges++;
+        ensureDestination().VolumetricLighting!.Night.SetTo(nightKey);
         return true;
     }
 
     private bool ScaleFogDistances(IWeatherGetter source, Func<Weather> ensureDestination)
     {
-        var changed = false;
+        var near = source.FogDistanceNightNear;
+        var far = source.FogDistanceNightFar;
+        var scaledNear = (float)(near * _settings.FNAM.FogDistanceNightNearMultiplier);
+        var scaledFar = (float)(far * _settings.FNAM.FogDistanceNightFarMultiplier);
+        var nearChanged = scaledNear != near;
+        var farChanged = scaledFar != far;
+        if (!nearChanged && !farChanged)
+        {
+            return false;
+        }
 
-        changed |= ScaleFogDistanceByFactor(
-            source.FogDistanceNightNear,
-            _settings.FNAM.FogDistanceNightNearMultiplier,
-            value =>
-            {
-                ensureDestination().FogDistanceNightNear = value;
-                return true;
-            });
-        changed |= ScaleFogDistanceByFactor(
-            source.FogDistanceNightFar,
-            _settings.FNAM.FogDistanceNightFarMultiplier,
-            value =>
-            {
-                ensureDestination().FogDistanceNightFar = value;
-                return true;
-            });
+        if (!float.IsFinite(scaledNear) || !float.IsFinite(scaledFar) ||
+            (near < far && scaledNear >= scaledFar))
+        {
+            Console.WriteLine(
+                $"Darker Weather Nights: Warning: Keeping original night fog distances for {source.EditorID} ({source.FormKey}). " +
+                $"Scaling near/far from {near}/{far} to {scaledNear}/{scaledFar} would produce an invalid range.");
+            return false;
+        }
 
-        return changed;
+        var destination = ensureDestination();
+        destination.FogDistanceNightNear = scaledNear;
+        destination.FogDistanceNightFar = scaledFar;
+        _fogDistanceChanges += nearChanged && farChanged ? 2 : 1;
+        return true;
     }
 
     private bool ScaleWeatherColorNight(
@@ -407,23 +411,6 @@ internal sealed class WeatherProcessor
         }
 
         _colorChanges++;
-        return true;
-    }
-
-    private bool ScaleFogDistanceByFactor(float baseline, double multiplier, Func<float, bool> apply)
-    {
-        var scaled = (float)(baseline * multiplier);
-        if (scaled == baseline)
-        {
-            return false;
-        }
-
-        if (!apply(scaled))
-        {
-            return false;
-        }
-
-        _fogDistanceChanges++;
         return true;
     }
 
@@ -496,10 +483,5 @@ internal sealed class WeatherProcessor
     {
         var scaled = value * multiplier;
         return (float)Math.Clamp(scaled, 0f, 255f);
-    }
-
-    private static bool AreVolumetricChannelsEqual(float left, float right)
-    {
-        return IsApproximately(left, right);
     }
 }
