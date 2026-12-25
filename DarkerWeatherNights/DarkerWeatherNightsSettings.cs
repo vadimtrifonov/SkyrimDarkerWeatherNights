@@ -1,10 +1,22 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
+using Mutagen.Bethesda.Plugins;
+using Mutagen.Bethesda.Skyrim;
 using Mutagen.Bethesda.Synthesis.Settings;
 
 namespace DarkerWeatherNights;
 
-public sealed class DarkerWeatherNightsSettings
+/// <summary>The night multipliers applied to one weather record.</summary>
+internal interface INightMultipliers
+{
+    DarkerWeatherNightsSettings.PNAMSettings PNAM { get; }
+    DarkerWeatherNightsSettings.Nam0Settings NAM0 { get; }
+    DarkerWeatherNightsSettings.DALCSettings DALC { get; }
+    DarkerWeatherNightsSettings.HNAMSettings HNAM { get; }
+    DarkerWeatherNightsSettings.FNAMSettings FNAM { get; }
+}
+
+public sealed class DarkerWeatherNightsSettings : INightMultipliers
 {
     [SynthesisSettingName("Weather Selection")]
     [DefaultValue(WeatherInclusionMode.Vanilla)]
@@ -26,13 +38,45 @@ public sealed class DarkerWeatherNightsSettings
     [SynthesisSettingName("FNAM - Fog Distance (Night)")]
     public FNAMSettings FNAM { get; set; } = new();
 
+    [SynthesisSettingName("Weather Overrides (Night)")]
+    [SynthesisTooltip("Each entry is a complete set of multipliers that replaces the ones above for the weathers it lists. Listed weathers are always patched, whatever Weather Selection says.")]
+    public List<WeatherOverride> WeatherOverrides { get; set; } = new();
+
     public void Validate()
     {
-        PNAM.Validate(nameof(PNAM));
-        NAM0.Validate(nameof(NAM0));
-        DALC.Validate(nameof(DALC));
-        HNAM.Validate(nameof(HNAM));
-        FNAM.Validate(nameof(FNAM));
+        ValidateMultipliers(this, string.Empty);
+
+        for (var i = 0; i < WeatherOverrides.Count; i++)
+        {
+            ValidateMultipliers(WeatherOverrides[i], $"{nameof(WeatherOverrides)}[{i}].");
+        }
+    }
+
+    /// <summary>Maps each listed weather to its override entry. A weather can belong to one entry only.</summary>
+    internal Dictionary<FormKey, WeatherOverride> OverridesByWeather()
+    {
+        var overrides = new Dictionary<FormKey, WeatherOverride>();
+        foreach (var entry in WeatherOverrides)
+        {
+            foreach (var weather in entry.WeatherKeys())
+            {
+                if (!overrides.TryAdd(weather, entry))
+                {
+                    throw new ValidationException($"Weather {weather} is listed in more than one weather override.");
+                }
+            }
+        }
+
+        return overrides;
+    }
+
+    private static void ValidateMultipliers(INightMultipliers multipliers, string prefix)
+    {
+        multipliers.PNAM.Validate($"{prefix}{nameof(PNAM)}");
+        multipliers.NAM0.Validate($"{prefix}{nameof(NAM0)}");
+        multipliers.DALC.Validate($"{prefix}{nameof(DALC)}");
+        multipliers.HNAM.Validate($"{prefix}{nameof(HNAM)}");
+        multipliers.FNAM.Validate($"{prefix}{nameof(FNAM)}");
     }
 
     private static void ValidateRange(double value, string name)
@@ -216,6 +260,33 @@ public sealed class DarkerWeatherNightsSettings
         {
             ValidateNonNegative(FogDistanceNightNearMultiplier, $"{prefix}.{nameof(FogDistanceNightNearMultiplier)}");
             ValidateNonNegative(FogDistanceNightFarMultiplier, $"{prefix}.{nameof(FogDistanceNightFarMultiplier)}");
+        }
+    }
+
+    public sealed class WeatherOverride : INightMultipliers
+    {
+        [SynthesisSettingName("Weathers")]
+        [SynthesisTooltip("Weather records that use this entry instead of the main multipliers.")]
+        public List<IFormLinkGetter<IWeatherGetter>> Weathers { get; set; } = new();
+
+        [SynthesisSettingName("PNAM - Cloud Colors (Night)")]
+        public PNAMSettings PNAM { get; set; } = new();
+
+        [SynthesisSettingName("NAM0 - Weather Colors (Night)")]
+        public Nam0Settings NAM0 { get; set; } = new();
+
+        [SynthesisSettingName("DALC - Directional Ambient Lighting Colors (Night)")]
+        public DALCSettings DALC { get; set; } = new();
+
+        [SynthesisSettingName("HNAM - Volumetric Lighting (Night)")]
+        public HNAMSettings HNAM { get; set; } = new();
+
+        [SynthesisSettingName("FNAM - Fog Distance (Night)")]
+        public FNAMSettings FNAM { get; set; } = new();
+
+        internal IEnumerable<FormKey> WeatherKeys()
+        {
+            return Weathers.Select(weather => weather.FormKey).Where(key => !key.IsNull).Distinct();
         }
     }
 

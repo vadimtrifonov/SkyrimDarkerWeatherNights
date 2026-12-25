@@ -24,6 +24,8 @@ It does not touch day/dawn/dusk values, image spaces, interior lighting, or nonâ
 
 `DarkerWeatherNightsSettings.cs` exposes every multiplier via the Synthesis UI.
 
+Weather Overrides let you set separate multipliers for individual weathers.
+
 ## Compatibility
 
 - Compatible with most weather mods; tested with Azurite Weathers and Obsidian Weathers.

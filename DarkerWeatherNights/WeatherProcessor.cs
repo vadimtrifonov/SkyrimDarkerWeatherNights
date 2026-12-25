@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using Mutagen.Bethesda;
 using Mutagen.Bethesda.Plugins;
 using Mutagen.Bethesda.Plugins.Cache;
@@ -14,7 +15,8 @@ internal sealed class WeatherProcessor
 {
     private readonly IPatcherState<ISkyrimMod, ISkyrimModGetter> _state;
     private readonly DarkerWeatherNightsSettings _settings;
-    private readonly Dictionary<FormKey, FormKey> _nightVolumetricLights = new();
+    private readonly Dictionary<FormKey, DarkerWeatherNightsSettings.WeatherOverride> _overrides;
+    private readonly Dictionary<(FormKey Source, double Multiplier), FormKey> _nightVolumetricLights = new();
     private static readonly HashSet<ModKey> VanillaWeatherModKeys = new()
     {
         ModKey.FromNameAndExtension("Skyrim.esm"),
@@ -25,6 +27,7 @@ internal sealed class WeatherProcessor
     private int _colorChanges;
     private int _fogDistanceChanges;
     private int _weatherChanges;
+    private int _overriddenWeathers;
 
     public WeatherProcessor(
         IPatcherState<ISkyrimMod, ISkyrimModGetter> state,
@@ -32,26 +35,46 @@ internal sealed class WeatherProcessor
     {
         _state = state;
         _settings = settings;
+        _overrides = settings.OverridesByWeather();
     }
 
     public void Run()
     {
+        var missingOverrides = new HashSet<FormKey>(_overrides.Keys);
+
         foreach (var weatherGetter in _state.LoadOrder.PriorityOrder.Weather().WinningOverrides())
         {
-            if (ShouldSkipWeather(weatherGetter))
+            INightMultipliers multipliers = _settings;
+            if (_overrides.TryGetValue(weatherGetter.FormKey, out var weatherOverride))
+            {
+                // Listing a weather is an explicit choice, so it bypasses the default selection.
+                multipliers = weatherOverride;
+                missingOverrides.Remove(weatherGetter.FormKey);
+            }
+            else if (!IsSelectedByDefault(weatherGetter))
             {
                 continue;
+            }
+
+            if (WouldDiscardVolumetricLinks(weatherGetter))
+            {
+                continue;
+            }
+
+            if (weatherOverride != null)
+            {
+                _overriddenWeathers++;
             }
 
             Weather? patchWeather = null;
             Weather EnsurePatchWeather() => patchWeather ??= _state.PatchMod.Weathers.GetOrAddAsOverride(weatherGetter);
 
             var weatherRecordChanged = false;
-            weatherRecordChanged |= ScaleCloudLayers(weatherGetter, EnsurePatchWeather);
-            weatherRecordChanged |= ScaleNam0WeatherColors(weatherGetter, EnsurePatchWeather);
-            weatherRecordChanged |= ScaleDirectionalAmbientLighting(weatherGetter, EnsurePatchWeather);
-            weatherRecordChanged |= ScaleFogDistances(weatherGetter, EnsurePatchWeather);
-            weatherRecordChanged |= ScaleVolumetricLighting(weatherGetter, EnsurePatchWeather);
+            weatherRecordChanged |= ScaleCloudLayers(weatherGetter, multipliers, EnsurePatchWeather);
+            weatherRecordChanged |= ScaleNam0WeatherColors(weatherGetter, multipliers, EnsurePatchWeather);
+            weatherRecordChanged |= ScaleDirectionalAmbientLighting(weatherGetter, multipliers, EnsurePatchWeather);
+            weatherRecordChanged |= ScaleFogDistances(weatherGetter, multipliers, EnsurePatchWeather);
+            weatherRecordChanged |= ScaleVolumetricLighting(weatherGetter, multipliers, EnsurePatchWeather);
 
             if (weatherRecordChanged)
             {
@@ -60,37 +83,42 @@ internal sealed class WeatherProcessor
         }
 
         Console.WriteLine(
-            $"Darker Weather Nights: Weather records changed: {_weatherChanges}. Color fields adjusted: {_colorChanges}. Fog distance fields adjusted: {_fogDistanceChanges}.");
+            $"Darker Weather Nights: Weather records changed: {_weatherChanges}. Color fields adjusted: {_colorChanges}. Fog distance fields adjusted: {_fogDistanceChanges}. Weathers using an override: {_overriddenWeathers}.");
+
+        foreach (var weather in missingOverrides)
+        {
+            Console.WriteLine($"Darker Weather Nights: Warning: Override weather {weather} is not in the load order.");
+        }
     }
 
-    private bool ShouldSkipWeather(IWeatherGetter weather)
+    private bool IsSelectedByDefault(IWeatherGetter weather)
     {
         var editorId = weather.EditorID;
         if (!string.IsNullOrEmpty(editorId))
         {
             if (string.Equals(editorId, "WorldMapWeather", StringComparison.OrdinalIgnoreCase))
             {
-                return true;
+                return false;
             }
 
             if (editorId.StartsWith("FX", StringComparison.OrdinalIgnoreCase))
             {
-                return true;
+                return false;
             }
         }
 
-        if (_settings.WeatherInclusion == DarkerWeatherNightsSettings.WeatherInclusionMode.Vanilla &&
-            !VanillaWeatherModKeys.Contains(weather.FormKey.ModKey))
-        {
-            return true;
-        }
+        return _settings.WeatherInclusion != DarkerWeatherNightsSettings.WeatherInclusionMode.Vanilla ||
+               VanillaWeatherModKeys.Contains(weather.FormKey.ModKey);
+    }
 
+    private static bool WouldDiscardVolumetricLinks(IWeatherGetter weather)
+    {
         // Synthesis can substitute an older Mutagen version than the project specifies.
         if (weather.FormVersion < 43 && weather.VolumetricLighting != null &&
             typeof(Weather).Assembly.GetName().Version < new Version(0, 55, 0))
         {
             Console.WriteLine(
-                $"Darker Weather Nights: Warning: Skipping {editorId} ({weather.FormKey}, form version {weather.FormVersion}). " +
+                $"Darker Weather Nights: Warning: Skipping {weather.EditorID} ({weather.FormKey}, form version {weather.FormVersion}). " +
                 "Mutagen would discard its volumetric lighting links (HNAM). Use Mutagen 0.55.0 or newer in Synthesis.");
             return true;
         }
@@ -98,7 +126,7 @@ internal sealed class WeatherProcessor
         return false;
     }
 
-    private bool ScaleCloudLayers(IWeatherGetter source, Func<Weather> ensureDestination)
+    private bool ScaleCloudLayers(IWeatherGetter source, INightMultipliers multipliers, Func<Weather> ensureDestination)
     {
         var srcClouds = source.Clouds;
         var changed = false;
@@ -124,65 +152,65 @@ internal sealed class WeatherProcessor
 
                     return dstClouds[index]?.Colors;
                 },
-                _settings.PNAM.NightMultiplier);
+                multipliers.PNAM.NightMultiplier);
         }
 
         return changed;
     }
 
-    private bool ScaleNam0WeatherColors(IWeatherGetter source, Func<Weather> ensureDestination)
+    private bool ScaleNam0WeatherColors(IWeatherGetter source, INightMultipliers multipliers, Func<Weather> ensureDestination)
     {
         var changed = false;
 
         changed |= ScaleWeatherColorNight(
             source.SkyUpperColor,
             () => ensureDestination().SkyUpperColor,
-            _settings.NAM0.SkyUpperNightMultiplier);
+            multipliers.NAM0.SkyUpperNightMultiplier);
         changed |= ScaleWeatherColorNight(
             source.FogNearColor,
             () => ensureDestination().FogNearColor,
-            _settings.NAM0.FogNearNightMultiplier);
+            multipliers.NAM0.FogNearNightMultiplier);
         changed |= ScaleWeatherColorNight(
             source.AmbientColor,
             () => ensureDestination().AmbientColor,
-            _settings.NAM0.AmbientNightMultiplier);
+            multipliers.NAM0.AmbientNightMultiplier);
         changed |= ScaleWeatherColorNight(
             source.SunlightColor,
             () => ensureDestination().SunlightColor,
-            _settings.NAM0.SunlightNightMultiplier);
+            multipliers.NAM0.SunlightNightMultiplier);
         changed |= ScaleWeatherColorNight(
             source.SkyLowerColor,
             () => ensureDestination().SkyLowerColor,
-            _settings.NAM0.SkyLowerNightMultiplier);
+            multipliers.NAM0.SkyLowerNightMultiplier);
         changed |= ScaleWeatherColorNight(
             source.HorizonColor,
             () => ensureDestination().HorizonColor,
-            _settings.NAM0.HorizonNightMultiplier);
+            multipliers.NAM0.HorizonNightMultiplier);
         changed |= ScaleWeatherColorNight(
             source.EffectLightingColor,
             () => ensureDestination().EffectLightingColor,
-            _settings.NAM0.EffectLightingNightMultiplier);
+            multipliers.NAM0.EffectLightingNightMultiplier);
         changed |= ScaleWeatherColorNight(
             source.FogFarColor,
             () => ensureDestination().FogFarColor,
-            _settings.NAM0.FogFarNightMultiplier);
+            multipliers.NAM0.FogFarNightMultiplier);
         changed |= ScaleWeatherColorNight(
             source.SkyStaticsColor,
             () => ensureDestination().SkyStaticsColor,
-            _settings.NAM0.SkyStaticsNightMultiplier);
+            multipliers.NAM0.SkyStaticsNightMultiplier);
         changed |= ScaleWeatherColorNight(
             source.WaterMultiplierColor,
             () => ensureDestination().WaterMultiplierColor,
-            _settings.NAM0.WaterMultiplierNightMultiplier);
+            multipliers.NAM0.WaterMultiplierNightMultiplier);
         changed |= ScaleWeatherColorNight(
             source.MoonGlareColor,
             () => ensureDestination().MoonGlareColor,
-            _settings.NAM0.MoonGlareNightMultiplier);
+            multipliers.NAM0.MoonGlareNightMultiplier);
 
         return changed;
     }
 
-    private bool ScaleDirectionalAmbientLighting(IWeatherGetter source, Func<Weather> ensureDestination)
+    private bool ScaleDirectionalAmbientLighting(IWeatherGetter source, INightMultipliers multipliers, Func<Weather> ensureDestination)
     {
         var srcColors = source.DirectionalAmbientLightingColors;
         var srcNight = srcColors?.Night;
@@ -194,7 +222,7 @@ internal sealed class WeatherProcessor
         var changed = false;
         changed |= ScaleColorByFactor(
             srcNight.DirectionalXPlus,
-            _settings.DALC.SidesNightMultiplier,
+            multipliers.DALC.SidesNightMultiplier,
             color =>
             {
                 var dstNight = ensureDestination().DirectionalAmbientLightingColors?.Night;
@@ -208,7 +236,7 @@ internal sealed class WeatherProcessor
             });
         changed |= ScaleColorByFactor(
             srcNight.DirectionalXMinus,
-            _settings.DALC.SidesNightMultiplier,
+            multipliers.DALC.SidesNightMultiplier,
             color =>
             {
                 var dstNight = ensureDestination().DirectionalAmbientLightingColors?.Night;
@@ -222,7 +250,7 @@ internal sealed class WeatherProcessor
             });
         changed |= ScaleColorByFactor(
             srcNight.DirectionalYPlus,
-            _settings.DALC.SidesNightMultiplier,
+            multipliers.DALC.SidesNightMultiplier,
             color =>
             {
                 var dstNight = ensureDestination().DirectionalAmbientLightingColors?.Night;
@@ -236,7 +264,7 @@ internal sealed class WeatherProcessor
             });
         changed |= ScaleColorByFactor(
             srcNight.DirectionalYMinus,
-            _settings.DALC.SidesNightMultiplier,
+            multipliers.DALC.SidesNightMultiplier,
             color =>
             {
                 var dstNight = ensureDestination().DirectionalAmbientLightingColors?.Night;
@@ -250,7 +278,7 @@ internal sealed class WeatherProcessor
             });
         changed |= ScaleColorByFactor(
             srcNight.DirectionalZMinus,
-            _settings.DALC.ZNegativeNightMultiplier,
+            multipliers.DALC.ZNegativeNightMultiplier,
             color =>
             {
                 var dstNight = ensureDestination().DirectionalAmbientLightingColors?.Night;
@@ -264,7 +292,7 @@ internal sealed class WeatherProcessor
             });
         changed |= ScaleColorByFactor(
             srcNight.DirectionalZPlus,
-            _settings.DALC.ZPositiveNightMultiplier,
+            multipliers.DALC.ZPositiveNightMultiplier,
             color =>
             {
                 var dstNight = ensureDestination().DirectionalAmbientLightingColors?.Night;
@@ -278,7 +306,7 @@ internal sealed class WeatherProcessor
             });
         changed |= ScaleColorByFactor(
             srcNight.Specular,
-            _settings.DALC.SpecularNightMultiplier,
+            multipliers.DALC.SpecularNightMultiplier,
             color =>
             {
                 var dstNight = ensureDestination().DirectionalAmbientLightingColors?.Night;
@@ -294,16 +322,16 @@ internal sealed class WeatherProcessor
         return changed;
     }
 
-    private bool ScaleVolumetricLighting(IWeatherGetter source, Func<Weather> ensureDestination)
+    private bool ScaleVolumetricLighting(IWeatherGetter source, INightMultipliers multipliers, Func<Weather> ensureDestination)
     {
         var nightLink = source.VolumetricLighting?.Night;
-        var multiplier = _settings.HNAM.VolumetricLightingNightMultiplier;
+        var multiplier = multipliers.HNAM.VolumetricLightingNightMultiplier;
         if (nightLink == null || multiplier == 1)
         {
             return false;
         }
 
-        if (!_nightVolumetricLights.TryGetValue(nightLink.FormKey, out var nightKey))
+        if (!_nightVolumetricLights.TryGetValue((nightLink.FormKey, multiplier), out var nightKey))
         {
             var baseline = nightLink.TryResolve(_state.LinkCache);
             if (baseline == null ||
@@ -321,15 +349,19 @@ internal sealed class WeatherProcessor
                 return false;
             }
 
-            // Source EditorIDs can be missing or repeated. Key persistent allocations by source FormKey.
-            nightKey = _state.PatchMod.GetNextFormKey($"DWN_Night_{baseline.FormKey}");
+            // Source EditorIDs can be missing or repeated. Key persistent allocations by source FormKey,
+            // and by multiplier where an override scales the same light differently.
+            var allocation = multiplier == _settings.HNAM.VolumetricLightingNightMultiplier
+                ? $"DWN_Night_{baseline.FormKey}"
+                : $"DWN_Night_{baseline.FormKey}_{multiplier.ToString("R", CultureInfo.InvariantCulture)}";
+            nightKey = _state.PatchMod.GetNextFormKey(allocation);
             var night = _state.PatchMod.VolumetricLightings.DuplicateInAsNewRecord(baseline, nightKey);
             night.EditorID = $"DWN_{baseline.EditorID ?? "VOLI"}_{nightKey.ID:X6}";
             night.ColorR = scaledR;
             night.ColorG = scaledG;
             night.ColorB = scaledB;
 
-            _nightVolumetricLights.Add(nightLink.FormKey, nightKey);
+            _nightVolumetricLights.Add((nightLink.FormKey, multiplier), nightKey);
             _colorChanges++;
         }
 
@@ -337,12 +369,12 @@ internal sealed class WeatherProcessor
         return true;
     }
 
-    private bool ScaleFogDistances(IWeatherGetter source, Func<Weather> ensureDestination)
+    private bool ScaleFogDistances(IWeatherGetter source, INightMultipliers multipliers, Func<Weather> ensureDestination)
     {
         var near = source.FogDistanceNightNear;
         var far = source.FogDistanceNightFar;
-        var scaledNear = (float)(near * _settings.FNAM.FogDistanceNightNearMultiplier);
-        var scaledFar = (float)(far * _settings.FNAM.FogDistanceNightFarMultiplier);
+        var scaledNear = (float)(near * multipliers.FNAM.FogDistanceNightNearMultiplier);
+        var scaledFar = (float)(far * multipliers.FNAM.FogDistanceNightFarMultiplier);
         var nearChanged = scaledNear != near;
         var farChanged = scaledFar != far;
         if (!nearChanged && !farChanged)

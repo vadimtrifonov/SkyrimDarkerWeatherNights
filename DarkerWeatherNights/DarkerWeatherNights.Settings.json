@@ -28,5 +28,6 @@
   "FNAM": {
     "FogDistanceNightNearMultiplier": 1.0,
     "FogDistanceNightFarMultiplier": 1.0
-  }
+  },
+  "WeatherOverrides": []
 }
